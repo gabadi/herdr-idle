@@ -2,6 +2,7 @@ package sweep
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/DnzzL/herdr-idle/internal/herdr"
@@ -41,7 +42,7 @@ func withChildren(foreground []herdr.Process, agentPID int, table []OSProcess) [
 // server, a test run) that SIGTERM would cut.
 func busyChild(agentPID int, procs []herdr.Process) (herdr.Process, bool) {
 	for _, p := range procs {
-		if p.PID != agentPID && !isServer(p.Argv) {
+		if p.PID != agentPID && !isServer(p.Argv) && !isGitMonitor(p.Argv) && !isKeepAwake(p.Argv) {
 			return p, true
 		}
 	}
@@ -77,4 +78,36 @@ func isServer(argv []string) bool {
 		}
 	}
 	return false
+}
+
+// isGitMonitor reports whether argv is git's file system monitor: a cache
+// daemon git leaves behind, which holds no work.
+func isGitMonitor(argv []string) bool {
+	return slices.Contains(argv, "fsmonitor--daemon")
+}
+
+// scriptREPL is the interpreter droid's Script tool keeps between calls.
+const scriptREPL = "droid-script-runtime"
+
+// withoutIdleREPLs drops droid's script interpreters that run nothing: they
+// outlive the script they ran. One with a child is still at work.
+func withoutIdleREPLs(procs []herdr.Process, table []OSProcess) []herdr.Process {
+	parents := make(map[int]bool, len(table))
+	for _, p := range table {
+		parents[p.PPID] = true
+	}
+	return slices.DeleteFunc(procs, func(p herdr.Process) bool {
+		return len(p.Argv) > 0 && filepath.Base(p.Argv[0]) == scriptREPL && !parents[p.PID]
+	})
+}
+
+// isKeepAwake reports whether argv is a bare caffeinate, which Claude Code
+// leaves running for minutes after a reply. One wrapping a command is work.
+func isKeepAwake(argv []string) bool {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "caffeinate" {
+		return false
+	}
+	return !slices.ContainsFunc(argv[1:], func(arg string) bool {
+		return !strings.HasPrefix(arg, "-") && strings.Trim(arg, "0123456789") != ""
+	})
 }

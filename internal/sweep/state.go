@@ -25,7 +25,9 @@ type paneState struct {
 	SessionRef string     `json:"session_ref,omitempty"`
 	ResumeArgv []string   `json:"resume_argv,omitempty"`
 	Cwd        string     `json:"cwd,omitempty"`
-	StoppedAt  time.Time  `json:"stopped_at,omitzero"`
+	// ConfigDir is the Claude agent's CLAUDE_CONFIG_DIR, "" when unset.
+	ConfigDir string    `json:"config_dir,omitempty"`
+	StoppedAt time.Time `json:"stopped_at,omitzero"`
 	// TermIgnored is set when the agent outlived SIGTERM; it is not
 	// signalled again until its state changes.
 	TermIgnored bool `json:"term_ignored,omitempty"`
@@ -50,11 +52,20 @@ func (ps paneState) stopping() bool {
 // prefill is the command line typed at the pane's prompt: back to the
 // agent's directory, then its resume command.
 func (ps paneState) prefill() string {
-	cmd := shellJoin(ps.ResumeArgv)
+	cmd := ps.command()
 	if ps.Cwd == "" {
 		return cmd
 	}
 	return "cd " + shellQuote(ps.Cwd) + " && " + cmd
+}
+
+// command is the resume command, under the agent's own config directory.
+func (ps paneState) command() string {
+	cmd := shellJoin(ps.ResumeArgv)
+	if ps.ConfigDir == "" {
+		return cmd
+	}
+	return claudeConfigVar + "=" + shellQuote(ps.ConfigDir) + " " + cmd
 }
 
 // state maps pane id to that pane's state.

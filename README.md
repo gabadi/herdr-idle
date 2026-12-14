@@ -23,7 +23,7 @@ An agent pane waiting days for a review still holds its agent and its MCP
 servers in memory: **540–770 MB per idle Claude Code pane** with three MCP
 servers, measured on macOS. Ten of them hold 5–8 GB and do nothing.
 
-herdr-idle stops those agents after two quiet hours and leaves the pane where
+herdr-idle stops those agents after a quiet hour and leaves the pane where
 it was. Coming back to an asleep pane looks like this:
 
 ![An idle claude pane is put asleep, then resumed with Enter: it still remembers the word from before](docs/demo.gif)
@@ -86,7 +86,7 @@ For a trial run that stops nothing, set `dry_run = true` in the
 A pane is put asleep when all of these hold:
 
 - herdr shows its agent `idle` or `done`, with no change for `idle_minutes`
-  (two hours by default);
+  (one hour by default);
 - you are not focused on the pane;
 - the agent runs nothing besides its MCP or language servers: no shell, dev
   server or test run. A server is recognised by its program or package name:
@@ -174,7 +174,7 @@ restart. An invalid file is reported with every problem; checks keep the last
 valid config, or do nothing when there was none.
 
 ```toml
-idle_minutes = 120      # quiet time before a pane is put asleep
+idle_minutes = 60       # quiet time before a pane is put asleep
 interval_minutes = 10   # time between two checks
 exclude = []            # pane ids or agent session ids never put asleep
 dry_run = false         # true: log what would happen, do nothing
@@ -197,6 +197,8 @@ herdr plugin action invoke config   --plugin dnzzl.idle
 |---|---|
 | `preview` | Lists every agent pane and why it would or would not be put asleep. Changes nothing. |
 | `idle-now` | Runs a check now instead of waiting for the next one. |
+| `idle-pane` | Puts the focused pane asleep now, without the quiet period. |
+| `idle-tab` | Does the same for every agent in the current tab. |
 | `config` | Opens `config.toml` in your editor, creating it with the defaults. |
 
 ## Supported agents

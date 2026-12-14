@@ -44,6 +44,9 @@ type Signaler interface {
 type Processes interface {
 	// List returns every live process, zombies left out.
 	List(ctx context.Context) ([]OSProcess, error)
+	// Env returns the value of the environment variable name in process
+	// pid, "" when the process does not have it.
+	Env(ctx context.Context, pid int, name string) (string, error)
 }
 
 // Sessions reads what agents record about their own sessions.
@@ -51,7 +54,8 @@ type Sessions interface {
 	// ClaudeEntrypoint returns how a Claude Code session was started: "cli"
 	// interactive, "sdk-cli" for claude -p, "" when the file does not say.
 	// It fails with fs.ErrNotExist when no session file has that id.
-	ClaudeEntrypoint(ctx context.Context, sessionID string) (string, error)
+	// configDir is the agent's CLAUDE_CONFIG_DIR, "" when it has none.
+	ClaudeEntrypoint(ctx context.Context, configDir, sessionID string) (string, error)
 }
 
 // OSProcess is one row of the OS process table.
@@ -94,6 +98,9 @@ type Outcome struct {
 const PluginID = "dnzzl.idle"
 
 const (
+	// claudeConfigVar picks Claude Code's config directory, and with it the
+	// account and the session files.
+	claudeConfigVar = "CLAUDE_CONFIG_DIR"
 	// standInKind is the kind an asleep pane is reported as. herdr drops a
 	// report of the real kind once that agent has exited, and cannot resume
 	// this one, so a herdr restart never wakes the pane.
@@ -126,11 +133,34 @@ var termIgnored = fmt.Sprintf("agent still running %s after SIGTERM, left alone"
 // Sweeps of the same state file, and ForgetClosed, wait for each other only
 // while the state file is read and written, never while an agent exits.
 func (s Sweeper) Run(ctx context.Context) ([]Outcome, error) {
+	return s.run(ctx, nil)
+}
+
+// IdleNow puts one pane asleep without waiting: the pane may be focused and
+// need not have been quiet. Every other rule still applies.
+func (s Sweeper) IdleNow(ctx context.Context, paneID herdr.PaneID) ([]Outcome, error) {
+	if paneID == "" {
+		return nil, errors.New("no pane to put asleep")
+	}
+	return s.run(ctx, func(a herdr.Agent) bool { return a.PaneID == paneID })
+}
+
+// IdleTab is IdleNow for every agent pane in a tab.
+func (s Sweeper) IdleTab(ctx context.Context, tabID string) ([]Outcome, error) {
+	if tabID == "" {
+		return nil, errors.New("no tab to put asleep")
+	}
+	return s.run(ctx, func(a herdr.Agent) bool { return a.TabID == tabID })
+}
+
+// run is Run for every pane or, with asked, the idle actions for the panes it
+// picks.
+func (s Sweeper) run(ctx context.Context, asked func(herdr.Agent) bool) ([]Outcome, error) {
 	cfg, ok, cfgErr := s.Config.Load()
 	if !ok {
 		return nil, cfgErr
 	}
-	outcomes, err := s.stopQuiet(ctx, cfg, false)
+	outcomes, err := s.stopQuiet(ctx, cfg, false, asked)
 	if outcomes == nil && err != nil {
 		return nil, err
 	}
@@ -155,7 +185,7 @@ func (s Sweeper) Preview(ctx context.Context) ([]Outcome, error) {
 	if !ok {
 		return nil, cfgErr
 	}
-	outcomes, err := s.stopQuiet(ctx, cfg, true)
+	outcomes, err := s.stopQuiet(ctx, cfg, true, nil)
 	return outcomes, errors.Join(cfgErr, err)
 }
 
@@ -163,7 +193,7 @@ func (s Sweeper) Preview(ctx context.Context) ([]Outcome, error) {
 // that may be put asleep, under the state lock. Each pane's resume command
 // is saved before its agent is signalled. With preview it only says what it
 // would do.
-func (s Sweeper) stopQuiet(ctx context.Context, cfg config.Config, preview bool) ([]Outcome, error) {
+func (s Sweeper) stopQuiet(ctx context.Context, cfg config.Config, preview bool, asked func(herdr.Agent) bool) ([]Outcome, error) {
 	if !preview {
 		unlock, err := lockState(ctx, s.StatePath)
 		if err != nil {
@@ -185,8 +215,17 @@ func (s Sweeper) stopQuiet(ctx context.Context, cfg config.Config, preview bool)
 	var outcomes []Outcome
 	var errs []error
 	for _, a := range agents {
+		if asked != nil && !asked(a) {
+			continue
+		}
 		o := Outcome{PaneID: a.PaneID, Agent: a.Agent}
-		o.Reason = whyAwake(a, st[a.PaneID], now, cfg)
+		if asked != nil {
+			wanted, rules := a, cfg
+			wanted.Focused, rules.IdleAfter = false, 0
+			o.Reason = whyAwake(wanted, st[a.PaneID], now, rules)
+		} else {
+			o.Reason = whyAwake(a, st[a.PaneID], now, cfg)
+		}
 		if o.Reason == "" {
 			reason, err := s.stop(ctx, a, st, preview || cfg.DryRun)
 			if err != nil {
@@ -221,7 +260,11 @@ func (s Sweeper) stop(ctx context.Context, a herdr.Agent, st state, dryRun bool)
 	if err != nil {
 		return "", err
 	}
-	if p, busy := busyChild(agentProc.PID, withChildren(info.Foreground, agentProc.PID, table)); busy {
+	procs := withChildren(info.Foreground, agentProc.PID, table)
+	if a.Agent == "droid" {
+		procs = withoutIdleREPLs(procs, table)
+	}
+	if p, busy := busyChild(agentProc.PID, procs); busy {
 		if len(p.Argv) == 0 {
 			return fmt.Sprintf("running pid %d, command line unknown", p.PID), nil
 		}
@@ -231,12 +274,20 @@ func (s Sweeper) stop(ctx context.Context, a herdr.Agent, st state, dryRun bool)
 	if !ok {
 		return fmt.Sprintf("agent command line not recognised: %q", agentProc.Argv), nil
 	}
-	if reason, err := s.notInteractive(ctx, a); reason != "" || err != nil {
+	var configDir string
+	if a.Agent == "claude" {
+		configDir, err = s.Processes.Env(ctx, agentProc.PID, claudeConfigVar)
+		if err != nil {
+			return "", err
+		}
+	}
+	if reason, err := s.notInteractive(ctx, a, configDir); reason != "" || err != nil {
 		return reason, err
 	}
 	before := st[a.PaneID]
 	ps := before
 	ps.Kind, ps.SessionRef, ps.ResumeArgv, ps.Cwd = a.Agent, a.Session.Value, argv, agentProc.Cwd
+	ps.ConfigDir = configDir
 	if dryRun {
 		return "would be put asleep, resume with: " + ps.prefill(), nil
 	}
@@ -583,11 +634,11 @@ func groupLeader(info herdr.ProcessInfo) (herdr.Process, bool) {
 // notInteractive says why the pane's Claude session may not be the pane's
 // conversation: a claude -p run in the pane makes herdr take its one-shot
 // session as the pane's. Other kinds are not checked.
-func (s Sweeper) notInteractive(ctx context.Context, a herdr.Agent) (string, error) {
+func (s Sweeper) notInteractive(ctx context.Context, a herdr.Agent, configDir string) (string, error) {
 	if a.Agent != "claude" {
 		return "", nil
 	}
-	entry, err := s.Sessions.ClaudeEntrypoint(ctx, a.Session.Value)
+	entry, err := s.Sessions.ClaudeEntrypoint(ctx, configDir, a.Session.Value)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "no Claude session file for " + a.Session.Value, nil
 	}
@@ -636,7 +687,7 @@ func (s Sweeper) tellGoneDirs(ctx context.Context) ([]Outcome, error) {
 		if info.ForegroundGroupID != info.ShellPID {
 			continue
 		}
-		msg := "herdr-idle: " + ps.Cwd + " no longer exists. To resume this conversation from another folder, cd there and run: " + shellJoin(ps.ResumeArgv)
+		msg := "herdr-idle: " + ps.Cwd + " no longer exists. To resume this conversation from another folder, cd there and run: " + ps.command()
 		// Ctrl+U clears the prefill first, or Enter would run it with the
 		// message.
 		if err := s.Herdr.SendText(ctx, id, "\x15 "+shellJoin([]string{"echo", msg})+"\r"); err != nil {

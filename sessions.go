@@ -19,12 +19,14 @@ type claudeSessions struct {
 	getenv func(string) string
 }
 
-func (c claudeSessions) ClaudeEntrypoint(_ context.Context, id string) (string, error) {
+func (c claudeSessions) ClaudeEntrypoint(_ context.Context, dir, id string) (string, error) {
 	// The id lands in a glob: anything but a plain id matches nothing.
 	if id == "" || strings.ContainsAny(id, `/\*?[]`) || strings.HasPrefix(id, ".") {
 		return "", fmt.Errorf("claude session %q: %w", id, fs.ErrNotExist)
 	}
-	dir := c.getenv("CLAUDE_CONFIG_DIR")
+	if dir == "" {
+		dir = c.getenv("CLAUDE_CONFIG_DIR")
+	}
 	if dir == "" {
 		home := c.getenv("HOME")
 		if home == "" {

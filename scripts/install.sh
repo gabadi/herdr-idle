@@ -4,7 +4,7 @@
 # it, the checksum does not match, or the binary does not run here.
 set -eu
 
-REPO="DnzzL/herdr-idle"
+REPO="gabadi/herdr-idle"
 OUT="bin/herdr-idle"
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' herdr-plugin.toml | head -1)
 # Overridable so the fallback paths can be exercised against a local server.

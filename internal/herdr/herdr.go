@@ -34,6 +34,7 @@ const (
 // Agent is one agent pane from session.snapshot.
 type Agent struct {
 	PaneID         PaneID        `json:"pane_id"`
+	TabID          string        `json:"tab_id"`
 	Agent          Kind          `json:"agent"`
 	Status         Status        `json:"agent_status"`
 	Session        *AgentSession `json:"agent_session"`

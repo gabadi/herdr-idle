@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,9 @@ const usage = `herdr-idle — put idle agent panes asleep
 
 Usage:
   herdr-idle sweep         Put every qualifying agent pane asleep, once
+  herdr-idle idle-pane [id] Put one pane asleep now, without waiting
+                           (default: the focused pane)
+  herdr-idle idle-tab       Put every agent in the current tab asleep now
   herdr-idle daemon        Sweep every interval_minutes until the plugin is
                            disabled or herdr stops (herdr startup hook)
   herdr-idle preview       List every agent pane and why it would or would not
@@ -66,7 +70,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	// herdr starts the daemon only with its server: every other plugin
 	// command starts it when none runs, so a fresh install sweeps without a
 	// herdr restart.
-	if len(args) > 0 && slices.Contains([]string{"sweep", "preview", "config", "forget-closed", "ensure-daemon"}, args[0]) {
+	if len(args) > 0 && slices.Contains([]string{"sweep", "idle-pane", "idle-tab", "preview", "config", "forget-closed", "ensure-daemon"}, args[0]) {
 		if err := ensureDaemon(getenv); err != nil {
 			fmt.Fprintln(os.Stderr, "herdr-idle: start daemon:", err)
 		}
@@ -83,6 +87,26 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 			return err
 		}
 		outcomes, err := s.Run(ctx)
+		printOutcomes(stdout, outcomes, err)
+		return err
+	case (len(args) == 1 || len(args) == 2) && args[0] == "idle-pane":
+		s, err := newSweeper(getenv)
+		if err != nil {
+			return err
+		}
+		paneID := currentPane(getenv)
+		if len(args) == 2 {
+			paneID = args[1]
+		}
+		outcomes, err := s.IdleNow(ctx, herdr.PaneID(paneID))
+		printOutcomes(stdout, outcomes, err)
+		return err
+	case len(args) == 1 && args[0] == "idle-tab":
+		s, err := newSweeper(getenv)
+		if err != nil {
+			return err
+		}
+		outcomes, err := s.IdleTab(ctx, currentTab(getenv))
 		printOutcomes(stdout, outcomes, err)
 		return err
 	case len(args) == 1 && args[0] == "daemon":
@@ -242,6 +266,29 @@ func ensureDaemon(getenv func(string) string) error {
 		}
 		return cmd.Process.Release()
 	})
+}
+
+// currentPane is the pane the user is on: herdr tells a plugin action in its
+// context, and a shell in a pane has its own id.
+func currentPane(getenv func(string) string) string {
+	var c struct {
+		FocusedPaneID string `json:"focused_pane_id"`
+	}
+	if json.Unmarshal([]byte(getenv("HERDR_PLUGIN_CONTEXT_JSON")), &c) == nil && c.FocusedPaneID != "" {
+		return c.FocusedPaneID
+	}
+	return getenv("HERDR_PANE_ID")
+}
+
+// currentTab is the tab the user is on, found the way currentPane is.
+func currentTab(getenv func(string) string) string {
+	var c struct {
+		TabID string `json:"tab_id"`
+	}
+	if json.Unmarshal([]byte(getenv("HERDR_PLUGIN_CONTEXT_JSON")), &c) == nil && c.TabID != "" {
+		return c.TabID
+	}
+	return getenv("HERDR_TAB_ID")
 }
 
 // printOutcomes prints one line per agent pane.

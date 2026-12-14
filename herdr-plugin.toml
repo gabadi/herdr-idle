@@ -36,6 +36,18 @@ title = "Idle: put quiet agents asleep now"
 contexts = ["global"]
 command = ["./bin/herdr-idle", "sweep"]
 
+[[actions]]
+id = "idle-pane"
+title = "Idle: put this pane asleep now"
+contexts = ["pane"]
+command = ["./bin/herdr-idle", "idle-pane"]
+
+[[actions]]
+id = "idle-tab"
+title = "Idle: put this tab's agents asleep now"
+contexts = ["tab"]
+command = ["./bin/herdr-idle", "idle-tab"]
+
 # Actions run without a terminal: these two open the panes below.
 [[actions]]
 id = "preview"

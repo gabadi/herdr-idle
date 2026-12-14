@@ -68,8 +68,12 @@ type fakeHerdr struct {
 	// sendErr fails every send_text.
 	sendErr error
 	// closed panes are gone from herdr; listErr fails pane.list.
-	closed  map[herdr.PaneID]bool
-	listErr error
+	closed map[herdr.PaneID]bool
+	// env is each pid's environment; lookedIn is the config directory of
+	// the last Claude session lookup.
+	env      map[int]map[string]string
+	lookedIn string
+	listErr  error
 }
 
 func (f *fakeHerdr) Panes(context.Context) ([]herdr.PaneID, error) {
@@ -223,9 +227,10 @@ type fakeSignaler struct {
 	onTerminate func()
 }
 
-func (s *fakeSignaler) ClaudeEntrypoint(_ context.Context, id string) (string, error) {
+func (s *fakeSignaler) ClaudeEntrypoint(_ context.Context, dir, id string) (string, error) {
 	s.h.mu.Lock()
 	defer s.h.mu.Unlock()
+	s.h.lookedIn = dir
 	if s.h.noSessionFile[id] {
 		return "", fs.ErrNotExist
 	}
@@ -245,6 +250,12 @@ func (s *fakeSignaler) List(context.Context) ([]sweep.OSProcess, error) {
 		}
 	}
 	return all, nil
+}
+
+func (s *fakeSignaler) Env(_ context.Context, pid int, name string) (string, error) {
+	s.h.mu.Lock()
+	defer s.h.mu.Unlock()
+	return s.h.env[pid][name], nil
 }
 
 func (s *fakeSignaler) Terminate(pgid int) error {
@@ -917,10 +928,10 @@ func TestTemplateConfigMeansDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		run(t, s)
-		time.Sleep(119 * time.Minute)
+		time.Sleep(59 * time.Minute)
 		run(t, s)
 		if len(h.events) != 0 {
-			t.Fatalf("asleep before the default two hours: %q", h.events)
+			t.Fatalf("asleep before the default hour: %q", h.events)
 		}
 		time.Sleep(2 * time.Minute)
 		run(t, s)
@@ -1701,4 +1712,121 @@ func TestForgetClosedKeepsEverythingWhenHerdrCannotListPanes(t *testing.T) {
 			t.Errorf("capture removed while herdr was unreachable: %v", err)
 		}
 	})
+}
+
+func TestResumeKeepsTheAgentsClaudeConfigDir(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, p := claudePane("claude")
+		h, s := newWorld(t, a, p)
+		h.env = map[int]map[string]string{agentPGID: {"CLAUDE_CONFIG_DIR": "/home/me/.claude work"}}
+		putAsleep(t, s)
+		if h.lookedIn != "/home/me/.claude work" {
+			t.Fatalf("session looked up in %q", h.lookedIn)
+		}
+		want := "send_text " + pane + " CLAUDE_CONFIG_DIR='/home/me/.claude work' claude --resume " + sessionID
+		if got := h.events[len(h.events)-1]; got != want {
+			t.Fatalf("prefill:\n got %q\nwant %q", got, want)
+		}
+	})
+}
+
+func TestIdleNowSkipsTheWaitAndTheFocusRuleOnly(t *testing.T) {
+	tests := []struct {
+		name   string
+		status herdr.Status
+		asked  herdr.PaneID
+		want   bool
+	}{
+		{"focused and just idle", "idle", pane, true},
+		{"working", "working", pane, false},
+		{"another pane", "idle", "w9:p9", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, p := claudePane("claude")
+				a.Focused, a.Status = true, tt.status
+				h, s := newWorld(t, a, p)
+				if _, err := s.IdleNow(t.Context(), tt.asked); err != nil {
+					t.Fatal(err)
+				}
+				if got := slices.Contains(h.events, fmt.Sprintf("SIGTERM %d", agentPGID)); got != tt.want {
+					t.Fatalf("stopped %v, want %v: %q", got, tt.want, h.events)
+				}
+			})
+		})
+	}
+}
+
+func TestGitMonitorDoesNotKeepAPaneAwake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, p := claudePane("claude")
+		h, s := newWorld(t, a, p)
+		h.children[agentPGID] = []herdr.Process{{PID: 9000, Argv: []string{"git", "-c", "core.hooksPath=/dev/null", "fsmonitor--daemon", "run"}}}
+		putAsleep(t, s)
+		if !slices.Contains(h.events, fmt.Sprintf("SIGTERM %d", agentPGID)) {
+			t.Fatalf("not stopped: %q", h.events)
+		}
+	})
+}
+
+func TestDroidScriptREPLKeepsAPaneAwakeOnlyWhileItRunsSomething(t *testing.T) {
+	for name, running := range map[string]bool{"idle": false, "running a command": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, p := claudePane("droid")
+				a.Agent, a.Session.Agent, a.Session.Source = "droid", "droid", "herdr:droid"
+				h, s := newWorld(t, a, p)
+				h.children[agentPGID] = []herdr.Process{{PID: 9000, Argv: []string{"/x/bin/droid-script-runtime"}}}
+				if running {
+					h.children[9000] = []herdr.Process{{PID: 9001, Argv: []string{"npm", "test"}}}
+				}
+				putAsleep(t, s)
+				if got := slices.Contains(h.events, fmt.Sprintf("SIGTERM %d", agentPGID)); got == running {
+					t.Fatalf("stopped %v with running %v: %q", got, running, h.events)
+				}
+			})
+		})
+	}
+}
+
+func TestIdleTabStopsOnlyThatTabsAgents(t *testing.T) {
+	for tab, want := range map[string]bool{"w1:t1": true, "w1:t2": false} {
+		t.Run(tab, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, p := claudePane("claude")
+				a.Focused, a.TabID = true, "w1:t1"
+				h, s := newWorld(t, a, p)
+				if _, err := s.IdleTab(t.Context(), tab); err != nil {
+					t.Fatal(err)
+				}
+				if got := slices.Contains(h.events, fmt.Sprintf("SIGTERM %d", agentPGID)); got != want {
+					t.Fatalf("stopped %v, want %v: %q", got, want, h.events)
+				}
+			})
+		})
+	}
+}
+
+func TestCaffeinateKeepsAPaneAwakeOnlyWhenItRunsACommand(t *testing.T) {
+	tests := map[string]struct {
+		argv []string
+		want bool
+	}{
+		"bare":     {[]string{"caffeinate", "-i", "-t", "300"}, true},
+		"wrapping": {[]string{"caffeinate", "-i", "make"}, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, p := claudePane("claude")
+				h, s := newWorld(t, a, p)
+				h.children[agentPGID] = []herdr.Process{{PID: 9000, Argv: tt.argv}}
+				putAsleep(t, s)
+				if got := slices.Contains(h.events, fmt.Sprintf("SIGTERM %d", agentPGID)); got != tt.want {
+					t.Fatalf("stopped %v, want %v: %q", got, tt.want, h.events)
+				}
+			})
+		})
+	}
 }
